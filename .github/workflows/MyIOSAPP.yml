@@ -177,6 +177,16 @@ jobs:
                       txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
                       txt = txt.replace("/data/data/com.termux/files/usr", termux_usr)
                       open(fp, "w", encoding="utf-8").write(txt)
+
+          # Ensure libcrypto.so and libssl.so symlinks exist for linker
+          lib_dir = os.path.join(termux_usr, "lib")
+          for base in ("libcrypto", "libssl"):
+              plain = os.path.join(lib_dir, f"{base}.so")
+              if not os.path.exists(plain):
+                  for fn in sorted(os.listdir(lib_dir)):
+                      if fn.startswith(f"{base}.so."):
+                          os.symlink(fn, plain)
+                          break
           PYEOF
 
       - name: Clone QEMU-iOS Repository
@@ -198,7 +208,7 @@ jobs:
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
           TARGETS="${{ inputs.target_list || 'arm-softmmu' }}"
 
-          EXTRA_LIBS="-llog"
+          EXTRA_LIBS="-llog -Wl,--no-as-needed -lcrypto -lssl -Wl,--as-needed"
           for lib in android-shmem android-posix-semaphore android-support; do
             if [ -f "$TERMUX_USR/lib/lib${lib}.so" ] || [ -f "$TERMUX_USR/lib/lib${lib}.a" ]; then
               EXTRA_LIBS="$EXTRA_LIBS -l${lib}"
@@ -285,6 +295,7 @@ jobs:
           import os, re, shutil, subprocess
 
           build_dir = "qemu-build"
+          sysroot = os.environ["SYSROOT"]
           termux_lib = os.path.join(os.environ["TERMUX_USR"], "lib")
           ndk_cxx = os.path.join(
               os.environ["TOOLCHAIN"],
@@ -292,20 +303,44 @@ jobs:
           )
           out_dir = "out/jniLibs/arm64-v8a"
 
+          def is_elf(path):
+              try:
+                  with open(path, "rb") as f:
+                      return f.read(4) == b"\x7fELF"
+              except OSError:
+                  return False
+
+          def resolve_sysroot_file(path):
+              seen = set()
+              cur = path
+              while os.path.islink(cur):
+                  if cur in seen:
+                      break
+                  seen.add(cur)
+                  target = os.readlink(cur)
+                  if target.startswith("/data/data/com.termux"):
+                      cur = os.path.join(sysroot, target.lstrip("/"))
+                  elif os.path.isabs(target):
+                      cur = target
+                  else:
+                      cur = os.path.normpath(os.path.join(os.path.dirname(cur), target))
+              return cur if os.path.isfile(cur) else None
+
           qemu_bin = None
           for root, _, files in os.walk(build_dir):
               for fn in files:
-                  if fn.startswith("qemu-system-") and not fn.endswith((".o", ".d", ".p", ".debug")):
+                  if re.match(r"^qemu-system-[a-z0-9_]+$", fn):
                       fp = os.path.join(root, fn)
-                      if os.access(fp, os.X_OK):
+                      if is_elf(fp):
                           qemu_bin = fp
                           break
               if qemu_bin:
                   break
 
           if not qemu_bin:
-              raise RuntimeError("qemu-system-* binary not found!")
+              raise RuntimeError("Compiled ELF qemu-system-* binary not found!")
 
+          print(f"Found QEMU ELF binary: {qemu_bin}")
           engine_out = os.path.join(out_dir, "libqemu_engine.so")
           shutil.copy2(qemu_bin, engine_out)
 
@@ -342,14 +377,16 @@ jobs:
                   if norm in copied:
                       continue
 
-                  src = os.path.join(termux_lib, dep)
-                  if not os.path.exists(src) and dep == "libc++_shared.so" and os.path.exists(ndk_cxx):
-                      src = ndk_cxx
-                  if not os.path.exists(src):
+                  candidate = os.path.join(termux_lib, dep)
+                  real_src = resolve_sysroot_file(candidate)
+                  if not real_src and dep == "libc++_shared.so" and os.path.isfile(ndk_cxx):
+                      real_src = ndk_cxx
+                  if not real_src:
+                      print(f"[Warn] Missing dependency: {dep}")
                       continue
 
                   dst = os.path.join(out_dir, norm)
-                  shutil.copy2(os.path.realpath(src), dst)
+                  shutil.copy2(real_src, dst)
                   copied[norm] = dst
                   queue.append(dst)
 
@@ -369,6 +406,11 @@ jobs:
           strip_bin = os.path.join(os.environ["TOOLCHAIN"], "bin/llvm-strip")
           for elf in all_elfs:
               subprocess.run([strip_bin, "--strip-unneeded", elf], check=False)
+
+          print(f"Successfully packaged {len(all_elfs)} files into {out_dir}:")
+          for fn in sorted(os.listdir(out_dir)):
+              sz = os.path.getsize(os.path.join(out_dir, fn)) // 1024
+              print(f"  - {fn} ({sz} KB)")
           PYEOF
 
       - name: Upload Ready jniLibs Artifact
