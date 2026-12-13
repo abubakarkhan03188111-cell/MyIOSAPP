@@ -134,7 +134,7 @@ jobs:
                   pkgs[info["Package"]] = info
 
           roots = [
-              "glib", "pixman", "zlib", "libffi", "pcre2", "libiconv",
+              "glib", "libpixman", "pixman", "zlib", "libffi", "pcre2", "libiconv",
               "gettext", "openssl", "libpng", "libjpeg-turbo", "dtc",
               "libandroid-shmem", "libandroid-support", "libandroid-posix-semaphore",
               "libbz2", "liblzma", "libzstd", "libexpat", "libslirp",
@@ -177,6 +177,10 @@ jobs:
                       txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
                       txt = txt.replace("/data/data/com.termux/files/usr", termux_usr)
                       open(fp, "w", encoding="utf-8").write(txt)
+
+          pc_pixman = os.path.join(termux_usr, "lib/pkgconfig/pixman-1.pc")
+          assert os.path.exists(pc_pixman), "pixman-1.pc not found in sysroot!"
+          print("Verified pixman-1.pc:", pc_pixman)
           PYEOF
 
       - name: Clone QEMU-iOS Repository
