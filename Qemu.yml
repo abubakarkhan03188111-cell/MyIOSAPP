@@ -1,0 +1,303 @@
+name: Build QEMU-iOS (Android ARM64 jniLibs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: 'QEMU-iOS Git Repo URL (e.g. devos50/qemu-ios or any fork)'
+        required: true
+        default: 'https://github.com/devos50/qemu-ios.git'
+      repo_branch:
+        description: 'Branch name (khali chhoro default branch ke liye)'
+        required: false
+        default: ''
+      target_list:
+        description: 'QEMU Target (arm-softmmu = iPhone 2G / S5L8900)'
+        required: true
+        default: 'arm-softmmu'
+      api_level:
+        description: 'Android API Level (24+ recommended)'
+        required: true
+        default: '24'
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Install Host Build Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git curl wget python3 python3-pip python3-venv \
+            ninja-build meson pkg-config bison flex \
+            autoconf automake libtool cmake make \
+            patchelf binutils dpkg zstd xz-utils
+
+      - name: Setup Android NDK & Cross-Toolchain Wrappers
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          API="${{ inputs.api_level }}"
+
+          WRAP_DIR="$PWD/ndk-wrap"
+          mkdir -p "$WRAP_DIR"
+          ln -sf "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang" "$WRAP_DIR/aarch64-linux-android-gcc"
+          ln -sf "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++" "$WRAP_DIR/aarch64-linux-android-g++"
+          ln -sf "$TOOLCHAIN/bin/llvm-ar" "$WRAP_DIR/aarch64-linux-android-ar"
+          ln -sf "$TOOLCHAIN/bin/llvm-ranlib" "$WRAP_DIR/aarch64-linux-android-ranlib"
+          ln -sf "$TOOLCHAIN/bin/llvm-nm" "$WRAP_DIR/aarch64-linux-android-nm"
+          ln -sf "$TOOLCHAIN/bin/llvm-strip" "$WRAP_DIR/aarch64-linux-android-strip"
+          ln -sf "$TOOLCHAIN/bin/llvm-objcopy" "$WRAP_DIR/aarch64-linux-android-objcopy"
+          ln -sf "$TOOLCHAIN/bin/ld.lld" "$WRAP_DIR/aarch64-linux-android-ld"
+          ln -sf "$(which pkg-config)" "$WRAP_DIR/aarch64-linux-android-pkg-config"
+
+          echo "Using NDK: $NDK_DIR (API $API)"
+          echo "NDK_DIR=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "WRAP_DIR=$WRAP_DIR" >> "$GITHUB_ENV"
+          echo "SYSROOT=$PWD/termux-sysroot" >> "$GITHUB_ENV"
+          echo "TERMUX_USR=$PWD/termux-sysroot/data/data/com.termux/files/usr" >> "$GITHUB_ENV"
+
+      - name: Fetch Termux ARM64 Dependencies (Sysroot)
+        run: |
+          mkdir -p "$SYSROOT" debs
+          python3 - << 'PYEOF'
+          import gzip, os, re, subprocess, urllib.request
+
+          REPO = "https://packages.termux.dev/apt/termux-main"
+          INDEX_URL = f"{REPO}/dists/stable/main/binary-aarch64/Packages.gz"
+          print("Downloading Termux aarch64 package index...")
+          raw = gzip.decompress(urllib.request.urlopen(INDEX_URL).read()).decode("utf-8", errors="replace")
+
+          pkgs = {}
+          for block in raw.strip().split("\n\n"):
+              info = {}
+              for line in block.splitlines():
+                  if ": " in line:
+                      k, v = line.split(": ", 1)
+                      info[k.strip()] = v.strip()
+              if "Package" in info and "Filename" in info:
+                  pkgs[info["Package"]] = info
+
+          roots = [
+              "glib", "pixman", "zlib", "libffi", "pcre2", "libiconv",
+              "gettext", "openssl", "libpng", "libjpeg-turbo", "dtc",
+              "libandroid-shmem", "libandroid-support", "libandroid-posix-semaphore",
+              "libbz2", "liblzma", "libzstd", "libexpat", "libslirp",
+              "libgmp", "libnettle", "libgnutls", "ncurses", "readline", "libc++"
+          ]
+
+          selected = set()
+          queue = list(roots)
+          while queue:
+              name = queue.pop(0)
+              if name in selected or name not in pkgs:
+                  continue
+              selected.add(name)
+              deps = pkgs[name].get("Depends", "")
+              for part in deps.split(","):
+                  part = part.strip()
+                  if not part:
+                      continue
+                  alt = part.split("|")[0].strip()
+                  dep_name = re.split(r"[\s(]", alt)[0].strip()
+                  if dep_name and dep_name not in selected and dep_name in pkgs:
+                      queue.append(dep_name)
+
+          sysroot = os.environ["SYSROOT"]
+          print(f"Downloading & extracting {len(selected)} packages...")
+          for name in sorted(selected):
+              fn = pkgs[name]["Filename"]
+              url = f"{REPO}/{fn}"
+              deb_path = os.path.join("debs", os.path.basename(fn))
+              urllib.request.urlretrieve(url, deb_path)
+              subprocess.run(["dpkg-deb", "-x", deb_path, sysroot], check=True)
+
+          termux_usr = os.path.join(sysroot, "data/data/com.termux/files/usr")
+          for rel in ("lib/pkgconfig", "share/pkgconfig"):
+              d = os.path.join(termux_usr, rel)
+              if not os.path.isdir(d):
+                  continue
+              for fn in os.listdir(d):
+                  if fn.endswith(".pc"):
+                      fp = os.path.join(d, fn)
+                      txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
+                      txt = txt.replace("/data/data/com.termux/files/usr", termux_usr)
+                      open(fp, "w", encoding="utf-8").write(txt)
+          print("Termux ARM64 sysroot ready.")
+          PYEOF
+
+      - name: Clone QEMU-iOS Repository
+        run: |
+          if [ -n "${{ inputs.repo_branch }}" ]; then
+            git clone --depth 1 --branch "${{ inputs.repo_branch }}" "${{ inputs.repo_url }}" qemu-src
+          else
+            git clone --depth 1 "${{ inputs.repo_url }}" qemu-src
+          fi
+          cd qemu-src
+          git submodule update --init --depth 1 || true
+
+      - name: Configure & Build QEMU-iOS
+        run: |
+          export PATH="$WRAP_DIR:$TOOLCHAIN/bin:$PATH"
+          export PKG_CONFIG_LIBDIR="$TERMUX_USR/lib/pkgconfig:$TERMUX_USR/share/pkgconfig"
+          export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+
+          mkdir -p qemu-build
+          cd qemu-build
+
+          HELP_TEXT=$(../qemu-src/configure --help 2>&1 || true)
+          FLAGS=(
+            --target-list="${{ inputs.target_list }}"
+            --cross-prefix="aarch64-linux-android-"
+            --cpu="aarch64"
+            --host-cc="gcc"
+            --extra-cflags="-O2 -fPIC -I$TERMUX_USR/include -Wno-error"
+            --extra-ldflags="-L$TERMUX_USR/lib -Wl,-rpath-link,$TERMUX_USR/lib -llog -landroid-shmem"
+          )
+
+          # Sirf wahi optional flags add honge jo is QEMU version mein supported hain
+          for opt in \
+            --enable-vnc \
+            --disable-werror \
+            --disable-gtk \
+            --disable-sdl \
+            --disable-cocoa \
+            --disable-curses \
+            --disable-spice \
+            --disable-docs \
+            --disable-guest-agent \
+            --disable-tools \
+            --disable-kvm \
+            --disable-xen \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-capstone \
+            --disable-linux-io-uring; do
+            clean_opt="${opt#--disable-}"
+            clean_opt="${clean_opt#--enable-}"
+            if echo "$HELP_TEXT" | grep -q -- "$clean_opt"; then
+              FLAGS+=("$opt")
+            fi
+          done
+
+          echo "Running configure with: ${FLAGS[*]}"
+          ../qemu-src/configure "${FLAGS[@]}" || {
+            echo "=== CONFIGURE FAILED ==="
+            tail -n 80 config.log 2>/dev/null || tail -n 80 meson-logs/meson-log.txt 2>/dev/null || true
+            exit 1
+          }
+
+          make -j"$(nproc)"
+
+      - name: Package Ready Android jniLibs (patchelf Fix)
+        run: |
+          mkdir -p out/jniLibs/arm64-v8a
+          python3 - << 'PYEOF'
+          import os, re, shutil, subprocess
+
+          build_dir = "qemu-build"
+          termux_lib = os.path.join(os.environ["TERMUX_USR"], "lib")
+          ndk_cxx = os.path.join(
+              os.environ["TOOLCHAIN"],
+              "sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          )
+          out_dir = "out/jniLibs/arm64-v8a"
+
+          qemu_bin = None
+          for root, _, files in os.walk(build_dir):
+              for fn in files:
+                  if fn.startswith("qemu-system-") and not fn.endswith((".o", ".d", ".p", ".debug")):
+                      fp = os.path.join(root, fn)
+                      if os.access(fp, os.X_OK):
+                          qemu_bin = fp
+                          break
+              if qemu_bin:
+                  break
+
+          if not qemu_bin:
+              raise RuntimeError("qemu-system-* binary build output mein nahi mili!")
+
+          print(f"Found binary: {qemu_bin}")
+          engine_out = os.path.join(out_dir, "libqemu_engine.so")
+          shutil.copy2(qemu_bin, engine_out)
+
+          ANDROID_SYS_LIBS = {
+              "libc.so", "libm.so", "libdl.so", "liblog.so",
+              "libandroid.so", "libz.so", "libEGL.so", "libGLESv2.so",
+              "libOpenSLES.so", "libstdc++.so"
+          }
+
+          def get_needed(elf_path):
+              out = subprocess.check_output(["readelf", "-d", elf_path], text=True, errors="ignore")
+              return re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", out)
+
+          def normalize_so(name):
+              m = re.match(r"^(.*\.so)\..+$", name)
+              return m.group(1) if m else name
+
+          copied = {}
+          rename_map = {}
+          queue = [engine_out]
+          visited = set()
+
+          while queue:
+              cur = queue.pop(0)
+              if cur in visited:
+                  continue
+              visited.add(cur)
+              for dep in get_needed(cur):
+                  if dep in ANDROID_SYS_LIBS:
+                      continue
+                  norm = normalize_so(dep)
+                  if dep != norm:
+                      rename_map[dep] = norm
+                  if norm in copied:
+                      continue
+
+                  src = os.path.join(termux_lib, dep)
+                  if not os.path.exists(src) and dep == "libc++_shared.so" and os.path.exists(ndk_cxx):
+                      src = ndk_cxx
+                  if not os.path.exists(src):
+                      print(f"[Warn] Missing dependency in sysroot: {dep}")
+                      continue
+
+                  dst = os.path.join(out_dir, norm)
+                  shutil.copy2(os.path.realpath(src), dst)
+                  copied[norm] = dst
+                  queue.append(dst)
+
+          all_elfs = [engine_out] + list(copied.values())
+          for elf in all_elfs:
+              base = os.path.basename(elf)
+              if elf != engine_out:
+                  subprocess.run(["patchelf", "--set-soname", base, elf], check=False)
+              subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", elf], check=False)
+              for needed in get_needed(elf):
+                  if needed in rename_map:
+                      subprocess.run(
+                          ["patchelf", "--replace-needed", needed, rename_map[needed], elf],
+                          check=False
+                      )
+
+          strip_bin = os.path.join(os.environ["TOOLCHAIN"], "bin/llvm-strip")
+          for elf in all_elfs:
+              subprocess.run([strip_bin, "--strip-unneeded", elf], check=False)
+
+          print(f"Total packaged files ({len(all_elfs)}):")
+          for fn in sorted(os.listdir(out_dir)):
+              sz = os.path.getsize(os.path.join(out_dir, fn)) // 1024
+              print(f"  - {fn} ({sz} KB)")
+          PYEOF
+
+      - name: Upload Ready jniLibs Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-ios-arm64-jniLibs
+          path: out/jniLibs/arm64-v8a/
+          retention-days: 14
