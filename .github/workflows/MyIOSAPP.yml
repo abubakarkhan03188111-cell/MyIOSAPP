@@ -48,15 +48,64 @@ jobs:
 
           WRAP_DIR="$PWD/ndk-wrap"
           mkdir -p "$WRAP_DIR"
-          ln -sf "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang" "$WRAP_DIR/aarch64-linux-android-gcc"
-          ln -sf "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++" "$WRAP_DIR/aarch64-linux-android-g++"
-          ln -sf "$TOOLCHAIN/bin/llvm-ar" "$WRAP_DIR/aarch64-linux-android-ar"
-          ln -sf "$TOOLCHAIN/bin/llvm-ranlib" "$WRAP_DIR/aarch64-linux-android-ranlib"
-          ln -sf "$TOOLCHAIN/bin/llvm-nm" "$WRAP_DIR/aarch64-linux-android-nm"
-          ln -sf "$TOOLCHAIN/bin/llvm-strip" "$WRAP_DIR/aarch64-linux-android-strip"
-          ln -sf "$TOOLCHAIN/bin/llvm-objcopy" "$WRAP_DIR/aarch64-linux-android-objcopy"
-          ln -sf "$TOOLCHAIN/bin/ld.lld" "$WRAP_DIR/aarch64-linux-android-ld"
-          ln -sf "$(which pkg-config)" "$WRAP_DIR/aarch64-linux-android-pkg-config"
+
+          cat > "$WRAP_DIR/aarch64-linux-android-gcc" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-g++" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-clang" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-clang++" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-ar" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/llvm-ar" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-ranlib" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/llvm-ranlib" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-nm" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/llvm-nm" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-strip" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/llvm-strip" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-objcopy" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/llvm-objcopy" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-ld" << EOF
+          #!/usr/bin/env bash
+          exec "$TOOLCHAIN/bin/ld.lld" "\$@"
+          EOF
+
+          cat > "$WRAP_DIR/aarch64-linux-android-pkg-config" << EOF
+          #!/usr/bin/env bash
+          exec pkg-config "\$@"
+          EOF
+
+          chmod +x "$WRAP_DIR"/*
+          "$WRAP_DIR/aarch64-linux-android-gcc" --version
 
           echo "NDK_DIR=$NDK_DIR" >> "$GITHUB_ENV"
           echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
@@ -156,11 +205,21 @@ jobs:
           FLAGS=(
             --target-list="$TARGETS"
             --cross-prefix="aarch64-linux-android-"
+            --cc="$WRAP_DIR/aarch64-linux-android-gcc"
+            --cxx="$WRAP_DIR/aarch64-linux-android-g++"
             --cpu="aarch64"
             --host-cc="gcc"
             --extra-cflags="-O2 -fPIC -I$TERMUX_USR/include -Wno-error"
             --extra-ldflags="-L$TERMUX_USR/lib -Wl,-rpath-link,$TERMUX_USR/lib -llog -landroid-shmem"
           )
+
+          if echo "$HELP_TEXT" | grep -q -- "target-os"; then
+            if grep -q "android" ../qemu-src/configure 2>/dev/null; then
+              FLAGS+=(--target-os=android)
+            else
+              FLAGS+=(--target-os=linux)
+            fi
+          fi
 
           for opt in \
             --enable-vnc \
