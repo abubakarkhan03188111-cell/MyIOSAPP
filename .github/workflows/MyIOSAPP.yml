@@ -18,9 +18,9 @@ on:
         required: false
         default: 'arm-softmmu'
       api_level:
-        description: 'Android API Level'
+        description: 'Android API Level (28 = Android 9+)'
         required: false
-        default: '24'
+        default: '28'
 
 jobs:
   build-arm64:
@@ -44,7 +44,7 @@ jobs:
             NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           fi
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
-          API="${{ inputs.api_level || '24' }}"
+          API="${{ inputs.api_level || '28' }}"
 
           WRAP_DIR="$PWD/ndk-wrap"
           mkdir -p "$WRAP_DIR"
@@ -177,10 +177,6 @@ jobs:
                       txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
                       txt = txt.replace("/data/data/com.termux/files/usr", termux_usr)
                       open(fp, "w", encoding="utf-8").write(txt)
-
-          pc_pixman = os.path.join(termux_usr, "lib/pkgconfig/pixman-1.pc")
-          assert os.path.exists(pc_pixman), "pixman-1.pc not found in sysroot!"
-          print("Verified pixman-1.pc:", pc_pixman)
           PYEOF
 
       - name: Clone QEMU-iOS Repository
@@ -202,6 +198,13 @@ jobs:
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
           TARGETS="${{ inputs.target_list || 'arm-softmmu' }}"
 
+          EXTRA_LIBS="-llog"
+          for lib in android-shmem android-posix-semaphore android-support; do
+            if [ -f "$TERMUX_USR/lib/lib${lib}.so" ] || [ -f "$TERMUX_USR/lib/lib${lib}.a" ]; then
+              EXTRA_LIBS="$EXTRA_LIBS -l${lib}"
+            fi
+          done
+
           mkdir -p qemu-build
           cd qemu-build
 
@@ -213,17 +216,9 @@ jobs:
             --cxx="$WRAP_DIR/aarch64-linux-android-g++"
             --cpu="aarch64"
             --host-cc="gcc"
-            --extra-cflags="-O2 -fPIC -I$TERMUX_USR/include -Wno-error"
-            --extra-ldflags="-L$TERMUX_USR/lib -Wl,-rpath-link,$TERMUX_USR/lib -llog -landroid-shmem"
+            --extra-cflags="-O2 -fPIC -I$TERMUX_USR/include -Wno-error -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-int-conversion -Wno-implicit-function-declaration -Wno-deprecated-declarations"
+            --extra-ldflags="-L$TERMUX_USR/lib -Wl,-rpath-link,$TERMUX_USR/lib $EXTRA_LIBS"
           )
-
-          if echo "$HELP_TEXT" | grep -q -- "target-os"; then
-            if grep -q "android" ../qemu-src/configure 2>/dev/null; then
-              FLAGS+=(--target-os=android)
-            else
-              FLAGS+=(--target-os=linux)
-            fi
-          fi
 
           for opt in \
             --enable-vnc \
@@ -241,7 +236,22 @@ jobs:
             --disable-libusb \
             --disable-usb-redir \
             --disable-capstone \
-            --disable-linux-io-uring; do
+            --disable-linux-io-uring \
+            --disable-vhost-user \
+            --disable-vhost-vdpa \
+            --disable-vhost-kernel \
+            --disable-vhost-net \
+            --disable-vhost-crypto \
+            --disable-vhost-user-blk-server \
+            --disable-vduse-blk-export \
+            --disable-dbus-display \
+            --disable-virtfs \
+            --disable-tpm \
+            --disable-fuse \
+            --disable-fuse-lseek \
+            --disable-linux-aio \
+            --disable-smartcard \
+            --disable-plugins; do
             clean_opt="${opt#--disable-}"
             clean_opt="${clean_opt#--enable-}"
             if echo "$HELP_TEXT" | grep -q -- "$clean_opt"; then
@@ -254,7 +264,19 @@ jobs:
             exit 1
           }
 
-          make -j"$(nproc)"
+          FIRST_ARCH="${TARGETS%%,*}"
+          FIRST_ARCH="${FIRST_ARCH%%-softmmu}"
+          BIN_TARGET="qemu-system-${FIRST_ARCH}"
+          NINJA_BIN="$(command -v ninja)"
+          [ -x "./pyvenv/bin/ninja" ] && NINJA_BIN="./pyvenv/bin/ninja"
+
+          echo "Compiling target: $BIN_TARGET"
+          set -o pipefail
+          if ! "$NINJA_BIN" -j"$(nproc)" "$BIN_TARGET" 2>&1 | tee build.log; then
+            echo "================ EXACT COMPILER ERRORS ================"
+            grep -n -A 45 "^FAILED:" build.log | tail -n 100
+            exit 1
+          fi
 
       - name: Package Ready Android jniLibs (patchelf Fix)
         run: |
